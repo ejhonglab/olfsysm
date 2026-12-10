@@ -289,6 +289,9 @@ ModelParams const DEFAULT_PARAMS = []() {
     p.kc.refractory_period        = 0.0;
     p.kc.adapt_inc                = 0.0;
     p.kc.adapt_tau                = 0.2;
+    // no threshold accommodation
+    p.kc.accom_k                  = 0.0;
+    p.kc.accom_tau                = 0.15;
 
     p.kc.ignore_ffapl             = false;
     p.kc.fixed_thr                = 0;
@@ -992,8 +995,9 @@ void check_ext_inh(ModelParams const& p, RunVars const& rv) {
     }
 }
 
-/* Checks the KC refractory period and spike-frequency adaptation parameters
- * (p.kc.refractory_period, p.kc.adapt_inc, p.kc.adapt_tau). */
+/* Checks the KC refractory period, spike-frequency adaptation and threshold
+ * accommodation parameters (p.kc.refractory_period, p.kc.adapt_inc, p.kc.adapt_tau,
+ * p.kc.accom_k, p.kc.accom_tau). */
 void check_kc_spiking(ModelParams const& p) {
     // (also false for NaN)
     check(std::isfinite(p.kc.refractory_period) && p.kc.refractory_period >= 0);
@@ -1002,6 +1006,12 @@ void check_kc_spiking(ModelParams const& p) {
         check(std::isfinite(p.kc.adapt_tau) && p.kc.adapt_tau > 0);
         // (adaptation raises the somatic threshold, which does not determine spiking if
         // n_claws_active_to_spike > 0)
+        check(p.kc.n_claws_active_to_spike <= 0);
+    }
+    check(std::isfinite(p.kc.accom_k) && p.kc.accom_k >= 0);
+    if (p.kc.accom_k > 0) {
+        check(std::isfinite(p.kc.accom_tau) && p.kc.accom_tau > 0);
+        // (as for adaptation)
         check(p.kc.n_claws_active_to_spike <= 0);
     }
 }
@@ -3073,6 +3083,20 @@ void sim_KC_layer(
         kc_adaptation = Column::Zero(p.kc.N, 1);
         kc_adapt_decay = std::exp(-p.time.dt / p.kc.adapt_tau);
     }
+    // threshold accommodation (see p.kc.accom_k): each KC's low-pass of its potential
+    // above rest (its spontaneous input), which raises its threshold by accom_k times it
+    bool const kc_accom = p.kc.accom_k > 0;
+    Column kc_accom_lp;
+    double kc_accom_decay = 1.0;
+    double kc_accom_gain = 0.0;
+    if (kc_accom) {
+        check(rv.kc.spont_in.rows() == Eigen::Index(p.kc.N) &&
+            rv.kc.spont_in.cols() == 1
+        );
+        kc_accom_lp = Column::Zero(p.kc.N, 1);
+        kc_accom_decay = std::exp(-p.time.dt / p.kc.accom_tau);
+        kc_accom_gain = 1.0 - kc_accom_decay;
+    }
 
     // vesicle depletion at PN boutons (see p.pn.bouton_ves_p): available pool fraction
     // and un-depleted (release-driving) rate of each bouton at the previous step, both
@@ -3481,20 +3505,32 @@ void sim_KC_layer(
             kc_adaptation = kc_adapt_decay * kc_adaptation +
                 p.kc.adapt_inc * spikes.col(t-1);
         }
+        if (kc_accom) {
+            // (the potential at t-1, after any reset, raises the KC's threshold at t)
+            kc_accom_lp = kc_accom_decay * kc_accom_lp + kc_accom_gain * (
+                Vm.col(t-1) - rv.kc.spont_in
+            ).array().max(0.0).matrix();
+        }
 
         // TODO <= 0 for consistency?
-        if (p.kc.n_claws_active_to_spike < 0 && (kc_refractory || kc_adapt)) {
+        if (p.kc.n_claws_active_to_spike < 0 &&
+                (kc_refractory || kc_adapt || kc_accom)) {
             // (as the branch below, KC by KC: a refractory KC is held at 0 and cannot
-            // spike, and an adapted KC's threshold is raised in units of itself)
+            // spike, an adapted KC's threshold is raised in units of itself, and an
+            // accommodated KC's by accom_k times its low-passed depolarization)
             for (unsigned i = 0; i < p.kc.N; i++) {
                 if (kc_refractory && refr_left[i] > 0) {
                     Vm(i, t) = 0.0;
                     refr_left[i]--;
                     continue;
                 }
-                double thr_i = rv.kc.thr(i);
+                double const thr0 = rv.kc.thr(i);
+                double thr_i = thr0;
                 if (kc_adapt) {
-                    thr_i += kc_adaptation(i) * std::abs(thr_i);
+                    thr_i += kc_adaptation(i) * std::abs(thr0);
+                }
+                if (kc_accom) {
+                    thr_i += p.kc.accom_k * kc_accom_lp(i);
                 }
                 if (Vm(i, t) > thr_i) {
                     spikes(i, t) = 1.0;
@@ -3766,6 +3802,12 @@ void run_KC_sims(ModelParams const& p, RunVars& rv, bool regen) {
             rv.log(cat("p.kc.refractory_period=", p.kc.refractory_period,
                 " (", kc_refractory_steps(p), " steps), p.kc.adapt_inc=", p.kc.adapt_inc,
                 ", p.kc.adapt_tau=", p.kc.adapt_tau
+            ));
+        }
+        // (only if on, so the logs of other models do not change)
+        if (p.kc.accom_k != 0) {
+            rv.log(cat("p.kc.accom_k=", p.kc.accom_k, ", p.kc.accom_tau=",
+                p.kc.accom_tau
             ));
         }
         rv.log(cat("p.kc.wPNKC_one_row_per_claw=", p.kc.wPNKC_one_row_per_claw));

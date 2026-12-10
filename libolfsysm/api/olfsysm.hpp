@@ -476,6 +476,37 @@ struct ModelParams {
          * (off; outputs unchanged) and adapt_tau 0.2. */
         double adapt_inc;
         double adapt_tau;
+        /* Threshold accommodation of each KC: its threshold rises with a low-pass of its
+         * own potential above rest, a subthreshold, KC-intrinsic feedback (it acts
+         * before the KC spikes, so it changes which KCs fire, and with APL on or off). A
+         * per-KC variable u (in the units of Vm and rv.kc.thr, those of the PN>KC drive;
+         * 0 at the start of every odor simulation) follows the KC's depolarization
+         * above rest with time constant accom_tau (seconds), stepped as
+         *   u(t) = d * u(t-1) + (1 - d) * max(Vm(t-1) - rv.kc.spont_in, 0),
+         *   d = exp(-p.time.dt / accom_tau)
+         * (exact for a potential held over each step; Vm(t-1) after any reset, so the
+         * threshold at step t follows the potential up to t-1), and the KC spikes when
+         * Vm > thr + accom_k * u (plus any adaptation, adapt_inc). accom_k
+         * (dimensionless) is the threshold's rise per unit of sustained depolarization:
+         * a KC held at a potential V above rest has its threshold raised toward
+         * thr + accom_k * (V - rest).
+         * Rest is the KC's potential with spontaneous PN input (rv.kc.spont_in, the
+         * reference its threshold is set from), not 0 (Vm's reset value and its value
+         * without input): a low-pass of the raw potential would raise every KC's
+         * threshold by accom_k * spont_in before any odor, a static change of the
+         * thresholds, larger for KCs with more spontaneous input, not an accommodation.
+         * It is rectified at rest so that only depolarization accommodates: the reset
+         * after each spike, the rise from Vm = 0 at the start of each simulation and
+         * inhibition below rest (APL, KC-KC) never lower a threshold below rv.kc.thr,
+         * and a KC that has stayed at or below rest keeps rv.kc.thr exactly (with no
+         * odor, its tuned threshold). Acts wherever refractory_period does
+         * (thresholds picked from peak Vm without spiking are unaffected; the tuning
+         * for n_spikes_for_response > 1, which counts spikes, and APL tuning see it).
+         * Requires n_claws_active_to_spike <= 0. accom_k must be finite and >= 0, and,
+         * if > 0, accom_tau finite and > 0. Defaults accom_k 0 (off; outputs unchanged)
+         * and accom_tau 0.15. */
+        double accom_k;
+        double accom_tau;
 
         /* Ignore the FFAPL during KC simulation, even if run_FFAPL_sims has
          * been called. */

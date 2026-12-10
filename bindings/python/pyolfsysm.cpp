@@ -145,6 +145,8 @@ PYBIND11_MODULE(olfsysm, m) {
         .def_readwrite("refractory_period", &ModelParams::KC::refractory_period)
         .def_readwrite("adapt_inc", &ModelParams::KC::adapt_inc)
         .def_readwrite("adapt_tau", &ModelParams::KC::adapt_tau)
+        .def_readwrite("accom_k", &ModelParams::KC::accom_k)
+        .def_readwrite("accom_tau", &ModelParams::KC::accom_tau)
         .def_readwrite("ignore_ffapl", &ModelParams::KC::ignore_ffapl)
         .def_readwrite("fixed_thr", &ModelParams::KC::fixed_thr)
         .def_readwrite("n_claws_active_to_spike", &ModelParams::KC::n_claws_active_to_spike)

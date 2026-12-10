@@ -685,34 +685,42 @@ SHUFFLE_CONNECTOME_OPTIONS: Dict[str, bool] = {'pairs_kept': True, 'pairs_broken
 # what `shuffle_seed` is when `shuffle_connectome` is set and it is not passed
 DEFAULT_SHUFFLE_SEED = 0
 
-# `fit_mb_model` kwargs for a KC refractory period and spike-frequency adaptation
-# (olfsysm `mp.kc.refractory_period`, `mp.kc.adapt_inc`, `mp.kc.adapt_tau`: each kwarg
-# is the olfsysm parameter with a 'kc_' prefix). Each left at olfsysm's default (no
-# refractory period, no adaptation) if None, and only recorded in output params (and
+# `fit_mb_model` kwargs for a KC refractory period, spike-frequency adaptation and
+# threshold accommodation (olfsysm `mp.kc.refractory_period`, `mp.kc.adapt_inc`,
+# `mp.kc.adapt_tau`, `mp.kc.accom_k`, `mp.kc.accom_tau`: each kwarg is the olfsysm
+# parameter with a 'kc_' prefix). Each left at olfsysm's default (no refractory period,
+# no adaptation, no accommodation) if None, and only recorded in output params (and
 # model IDs) if passed.
 KC_SPIKING_PARAMS: Tuple[str, ...] = ('kc_refractory_period', 'kc_adapt_inc',
-    'kc_adapt_tau'
+    'kc_adapt_tau', 'kc_accom_k', 'kc_accom_tau'
 )
+# the time constants among `KC_SPIKING_PARAMS` (must be positive), each with the
+# parameter it requires
+_KC_SPIKING_TAUS: Dict[str, str] = {'kc_adapt_tau': 'kc_adapt_inc',
+    'kc_accom_tau': 'kc_accom_k'
+}
 
 
 def kc_spiking_param_dict(*, kc_refractory_period: Optional[float] = None,
-    kc_adapt_inc: Optional[float] = None, kc_adapt_tau: Optional[float] = None
+    kc_adapt_inc: Optional[float] = None, kc_adapt_tau: Optional[float] = None,
+    kc_accom_k: Optional[float] = None, kc_accom_tau: Optional[float] = None
     ) -> Dict[str, float]:
     """Returns checked `KC_SPIKING_PARAMS` (as floats), only those not None.
 
     See `fit_mb_model` for what each does. Raises ValueError for values olfsysm would
-    reject, and for `kc_adapt_tau` without `kc_adapt_inc`.
+    reject, for `kc_adapt_tau` without `kc_adapt_inc` and for `kc_accom_tau` without
+    `kc_accom_k`.
     """
-    params = {k: float(v) for k, v in zip(KC_SPIKING_PARAMS,
-        (kc_refractory_period, kc_adapt_inc, kc_adapt_tau)) if v is not None
-    }
-    if kc_adapt_tau is not None and kc_adapt_inc is None:
-        raise ValueError('kc_adapt_tau requires kc_adapt_inc')
+    values = (kc_refractory_period, kc_adapt_inc, kc_adapt_tau, kc_accom_k, kc_accom_tau)
+    params = {k: float(v) for k, v in zip(KC_SPIKING_PARAMS, values) if v is not None}
+    for tau, required in _KC_SPIKING_TAUS.items():
+        if tau in params and required not in params:
+            raise ValueError(f'{tau} requires {required}')
 
     for k, v in params.items():
-        if not np.isfinite(v) or v < 0 or (k == 'kc_adapt_tau' and v == 0):
-            raise ValueError(f'{k} must be finite and not negative (and kc_adapt_tau '
-                f'must be positive) (got {v})'
+        if not np.isfinite(v) or v < 0 or (k in _KC_SPIKING_TAUS and v == 0):
+            raise ValueError(f'{k} must be finite and not negative (and the time '
+                f'constants {", ".join(_KC_SPIKING_TAUS)} must be positive) (got {v})'
             )
     return params
 
@@ -728,9 +736,11 @@ def set_kc_spiking_params(mp: osm.ModelParams, params: Dict[str, float]) -> None
         assert k in KC_SPIKING_PARAMS, k
         attr = k[len('kc_'):]
         if not hasattr(mp.kc, attr):
+            change = ('threshold accommodation (mp.kc.accom_k)' if 'accom' in attr else
+                '"Add a KC refractory period and spike-frequency adaptation"'
+            )
             raise RuntimeError(f'{k} requires an olfsysm build with mp.kc.{attr} '
-                '(olfsysm "Add a KC refractory period and spike-frequency adaptation" or '
-                'later); pull and reinstall olfsysm'
+                f'(olfsysm {change} or later); pull and reinstall olfsysm'
             )
         setattr(mp.kc, attr, float(v))
         # (pybind11 attributes of the wrong type raise, but check the value was kept)
@@ -13797,6 +13807,7 @@ def fit_mb_model(orn_deltas: pd.DataFrame, *,
     claw_inh_pool: Optional[float] = None,
     kc_refractory_period: Optional[float] = None, kc_adapt_inc: Optional[float] = None,
     kc_adapt_tau: Optional[float] = None,
+    kc_accom_k: Optional[float] = None, kc_accom_tau: Optional[float] = None,
     time_stim_end: Optional[float] = None, time_end: Optional[float] = None,
     apl_taum: Optional[float] = None,
     # TODO replace return_dynamics w/ save_dynamics, then use new olfsysm code (to save
@@ -14411,6 +14422,31 @@ def fit_mb_model(orn_deltas: pd.DataFrame, *,
             `mp.kc.adapt_tau`, default 0.2 if None). Requires `kc_adapt_inc`. Must be
             finite and positive.
 
+        kc_accom_k: if not None, threshold accommodation of each KC (olfsysm
+            `mp.kc.accom_k`; dimensionless): the KC spikes when its potential exceeds
+            `thr + kc_accom_k * u`, where `u` is a low-pass (time constant
+            `kc_accom_tau`) of its potential above rest, `max(Vm - spont_in, 0)`, in the
+            units of the potential and the threshold (those of the PN>KC drive). So a
+            KC held at a potential `V` above rest has its threshold raised toward
+            `thr + kc_accom_k * (V - spont_in)`. Subthreshold and KC-intrinsic: it acts
+            before the KC spikes (so it changes which KCs fire), with APL on or off.
+            Rest is the KC's potential with spontaneous input (`spont_in`, which its
+            threshold is set from), so that a KC that has stayed at rest keeps its
+            threshold exactly (a low-pass of the raw potential would raise each
+            threshold by `kc_accom_k * spont_in` before any odor, a static, KC-specific
+            change of the thresholds rather than an accommodation), and only
+            depolarization accommodates (the reset after a spike, and inhibition below
+            rest, do not lower the threshold). Added to any `kc_adapt_inc` adaptation.
+            Active during tuning too (thresholds picked from peak potentials without
+            spiking are unaffected; APL tuning and the threshold tuning of
+            `n_spikes_for_response > 1`, which count spikes, see it). Not supported with
+            `n_claws_active_to_spike`. Must be finite and not negative. 0.0 has no
+            effect (but is recorded).
+
+        kc_accom_tau: time constant (seconds) of the low-pass `u` (olfsysm
+            `mp.kc.accom_tau`, default 0.15 if None). Requires `kc_accom_k`. Must be
+            finite and positive.
+
         time_stim_end: if not None, the end of the odor pulse (seconds after its onset
             at 0.0; olfsysm `mp.time_stim_end`, default 0.5 if None): the ORN input (and
             any `ext_inh_kc` / `ext_inh_bouton`) is on from onset until then.
@@ -15008,13 +15044,15 @@ def fit_mb_model(orn_deltas: pd.DataFrame, *,
 
     # (only those passed, to also add to param_dict below)
     kc_spiking_params = kc_spiking_param_dict(kc_refractory_period=kc_refractory_period,
-        kc_adapt_inc=kc_adapt_inc, kc_adapt_tau=kc_adapt_tau
+        kc_adapt_inc=kc_adapt_inc, kc_adapt_tau=kc_adapt_tau, kc_accom_k=kc_accom_k,
+        kc_accom_tau=kc_accom_tau
     )
-    if kc_spiking_params.get('kc_adapt_inc', 0) > 0 and n_claws_active_to_spike is not None:
-        raise ValueError('kc_adapt_inc not supported with n_claws_active_to_spike '
-            '(adaptation raises the somatic threshold, which then does not determine '
-            'spiking)'
-        )
+    for k in ('kc_adapt_inc', 'kc_accom_k'):
+        if kc_spiking_params.get(k, 0) > 0 and n_claws_active_to_spike is not None:
+            raise ValueError(f'{k} not supported with n_claws_active_to_spike '
+                '(adaptation / accommodation raises the somatic threshold, which then '
+                'does not determine spiking)'
+            )
     set_kc_spiking_params(mp, kc_spiking_params)
 
     # (only those passed, to also add to param_dict below. set before rv is created,
@@ -18859,7 +18897,7 @@ def make_fixed_param_kc_simulator(orn_deltas: pd.DataFrame, *,
             `claw_pow_ref` / `bouton_ves_p` / `ext_inh_kc` / `ext_inh_bouton` /
             `ext_inh_scale` / `apl_inh_divisive` / `bouton_inh_divisive` /
             `claw_inh_pool` / `kc_refractory_period` / `kc_adapt_inc` /
-            `kc_adapt_tau`) apply to the
+            `kc_adapt_tau` / `kc_accom_k` / `kc_accom_tau`) apply to the
             initial call and to all simulations (the external inhibition matrices stay
             set in the olfsysm variables the simulations reuse). So do `TIME_PARAMS`
             (`time_stim_end`, `time_end`: the odor pulse and the simulation length),
@@ -18879,11 +18917,12 @@ def make_fixed_param_kc_simulator(orn_deltas: pd.DataFrame, *,
     `kc_thr_factor` (one positive value per KC, in output row order), multiplying each
     KC's threshold (`fixed_thr` + 2 * its spontaneous input) for that simulation only
     (e.g. a per-trial excitability jitter, or thresholds that differ between KCs); those
-    outputs have no `fit_mb_model` equivalent. It also takes an optional `kc_spiking` dict (keys among
-    `KC_SPIKING_PARAMS`, checked as in `fit_mb_model`), setting those KC refractory /
-    adaptation parameters for that simulation only (others stay as the initial call set
-    them); the outputs equal those of a `fit_mb_model` call with these parameters and the
-    others fixed. With `spike_times=True` it returns a third output, every KC spike of
+    outputs have no `fit_mb_model` equivalent. It also takes an optional `kc_spiking`
+    dict (keys among `KC_SPIKING_PARAMS`, checked as in `fit_mb_model`), setting those
+    KC refractory / adaptation / accommodation parameters for that simulation only
+    (others stay as the initial call set them); the outputs equal those of a
+    `fit_mb_model` call with these parameters and the others fixed. With
+    `spike_times=True` it returns a third output, every KC spike of
     that simulation (`_spike_times_frame`: KC and odor positions, time step and time),
     e.g. to count spikes in windows of the response. Initial parameters have values for
     all keys of `optimizable_model_params` that apply to this model (PN<>APL weight
@@ -19019,11 +19058,9 @@ def make_fixed_param_kc_simulator(orn_deltas: pd.DataFrame, *,
 
             # (checked w/ the values of the parameters not overridden)
             effective = kc_spiking_param_dict(**{**initial_kc_spiking, **kc_spiking})
-            if effective.get('kc_adapt_inc', 0) > 0 and (
-                    int(mp.kc.n_claws_active_to_spike) > 0):
-                raise ValueError('kc_adapt_inc not supported with '
-                    'n_claws_active_to_spike'
-                )
+            for k in ('kc_adapt_inc', 'kc_accom_k'):
+                if effective.get(k, 0) > 0 and int(mp.kc.n_claws_active_to_spike) > 0:
+                    raise ValueError(f'{k} not supported with n_claws_active_to_spike')
             try:
                 set_kc_spiking_params(mp, effective)
                 return simulate(params, kc_thr_factor, spike_times=spike_times)
