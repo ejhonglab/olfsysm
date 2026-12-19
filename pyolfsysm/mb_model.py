@@ -845,6 +845,159 @@ def set_apl_dynamics_params(mp: osm.ModelParams, params: Dict[str, float]) -> No
         setattr(mp.kc, k, float(v))
         assert getattr(mp.kc, k) == float(v)
 
+
+# `fit_mb_model` kwargs for a curve between the APL's potential and the inhibition it
+# delivers (olfsysm `mp.kc.apl_curve_*`, each kwarg the olfsysm parameter of the same
+# name; on Tom's word of 2026-12-18, for the KC-remapping queue's E191). Two switches, one
+# per site: `apl_curve_claws` (APL>claw inhibition, or APL>KC without claws) and
+# `apl_curve_boutons` (APL>bouton inhibition), and one curve for both: its reference
+# `apl_curve_ref` (required when a switch is on), exponent `apl_curve_n`, ceiling
+# `apl_curve_ceiling` and threshold `apl_curve_thr` (see `apl_curve`). Off (linear) by
+# default, and only recorded in output params (and model IDs) if a switch is on.
+APL_CURVE_FLAG_PARAMS: Tuple[str, ...] = ('apl_curve_claws', 'apl_curve_boutons')
+APL_CURVE_VALUE_PARAMS: Tuple[str, ...] = ('apl_curve_ref', 'apl_curve_n',
+    'apl_curve_ceiling', 'apl_curve_thr'
+)
+APL_CURVE_PARAMS: Tuple[str, ...] = APL_CURVE_FLAG_PARAMS + APL_CURVE_VALUE_PARAMS
+# olfsysm's defaults for the curve's values (`apl_curve_ref` has none: 0 there, refused
+# when a switch is on). At these the curve is the identity on non-negative potentials.
+APL_CURVE_DEFAULTS: Dict[str, float] = {'apl_curve_n': 1.0, 'apl_curve_ceiling': np.inf,
+    'apl_curve_thr': 0.0
+}
+
+
+def apl_curve(potential: Union[float, np.ndarray], *, ref: float, n: float = 1.0,
+    ceiling: float = np.inf, thr: float = 0.0) -> np.ndarray:
+    """Returns the curve olfsysm applies to APL potentials with `mp.kc.apl_curve_*` on.
+
+    A numpy port of olfsysm's `apl_curve`, elementwise. With `a = potential / ref`:
+
+        f = ref * g(b),   b = max((a - thr) / (1 - thr), 0),
+        g(b) = b**n                                 (ceiling = inf),
+        g(b) = ceiling * b**n / (ceiling - 1 + b**n)    (ceiling > 1),
+
+    so every curve passes through the reference (`f(ref) = ref`, where the linear
+    inhibition has it), is 0 at and below `thr * ref` (and for any potential <= 0), and
+    tends to `ceiling * ref` for large potentials. Its slope at the reference (relative
+    to the linear one, 1) is `n * (1 - 1 / ceiling) / (1 - thr)`. The forms of the queue's
+    E191:
+
+    - power (cooperative release): `n` (2, 4; 1.5, 3, 6), i.e. `ref * a**n`;
+    - Hill with a ceiling: `n` and `ceiling`, e.g. `n=4, ceiling=2`, which is
+      `ref * a**4 / (0.5 + 0.5 * a**4)`. In the form `ref * a**n / (h + (1 - h) * a**n)`,
+      `h = 1 - 1 / ceiling`;
+    - saturating: `n=1` with `ceiling`, e.g. `ceiling=2`, `ref * a / (0.5 + 0.5 * a)`
+      (ceilings of 4/3, 4 and 8 times the reference are `h` 0.25, 0.75 and 0.875);
+    - threshold-linear: `thr` (e.g. 0.67) with `n=1`, `ref * max((a - thr) / (1 - thr), 0)`.
+
+    The forms combine (e.g. a threshold with a power and a ceiling). At `n=1`,
+    `ceiling=inf`, `thr=0` (olfsysm's defaults) it returns `max(potential, 0)`, and
+    exactly `potential` where that is positive (it is computed as
+    `x * b**(n - 1) / (h + (1 - h) * b**n)`, with `x = potential` when `thr == 0`, so no
+    division by `ref` enters the result there).
+
+    olfsysm's own function (`olfsysm.apl_curve(mp, A)`, which reads `ref`, `n`, `ceiling`
+    and `thr` from `mp.kc.apl_curve_*`) gives the values the simulation uses bit for bit;
+    this port follows its operations in the same order, so it agrees to rounding (numpy's
+    power may differ from the C library's in the last bit).
+
+    Args:
+        potential: APL potentials (any shape), in the units of olfsysm's `inh_sims`
+            (each unit's own, `apl_unit_inh_sims`, if the APL is split into units).
+        ref: the reference potential (finite, > 0).
+        n: the exponent (finite, > 0).
+        ceiling: the ceiling, in units of `ref` (> 1, or inf for none).
+        thr: the threshold, in units of `ref` (finite, in [0, 1)).
+    """
+    check_apl_curve_values(ref=ref, n=n, ceiling=ceiling, thr=thr)
+    A = np.asarray(potential, dtype=float)
+    if thr > 0:
+        x = (A - thr * ref) / (1.0 - thr)
+    else:
+        x = A.copy()
+    pos = x > 0
+    x = np.where(pos, x, 0.0)
+    b = x / ref
+    # (0**(n - 1) is inf for n < 1, at entries set to 0 below)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        bn1 = np.power(b, n - 1.0)
+        if np.isinf(ceiling):
+            out = x * bn1
+        else:
+            h = 1.0 - 1.0 / ceiling
+            out = x * bn1 / (h + (1.0 - h) * (bn1 * b))
+    return np.where(pos, out, 0.0)
+
+
+def check_apl_curve_values(*, ref: float, n: float, ceiling: float, thr: float) -> None:
+    """Raises ValueError for values of the APL curve olfsysm refuses (see `apl_curve`)."""
+    bad = []
+    if not (np.isfinite(ref) and ref > 0):
+        bad.append(f'apl_curve_ref must be finite and > 0 (got {ref})')
+    if not (np.isfinite(n) and n > 0):
+        bad.append(f'apl_curve_n must be finite and > 0 (got {n})')
+    # (NaN fails this too)
+    if not ceiling > 1:
+        bad.append(f'apl_curve_ceiling must be > 1, or inf for none (got {ceiling})')
+    if not (np.isfinite(thr) and 0 <= thr < 1):
+        bad.append(f'apl_curve_thr must be finite and in [0, 1) (got {thr})')
+    if bad:
+        raise ValueError('; '.join(bad))
+
+
+def apl_curve_param_dict(*, apl_curve_claws: bool = False,
+    apl_curve_boutons: bool = False, apl_curve_ref: Optional[float] = None,
+    apl_curve_n: Optional[float] = None, apl_curve_ceiling: Optional[float] = None,
+    apl_curve_thr: Optional[float] = None) -> Dict[str, Any]:
+    """Returns checked `APL_CURVE_PARAMS`: the switches that are on, and the values passed.
+
+    Empty if both switches are off. See `fit_mb_model` and `apl_curve`. Raises ValueError
+    for a value without a switch on, for a switch without `apl_curve_ref`, and for values
+    olfsysm would refuse.
+    """
+    flags = {k: True for k, v in zip(APL_CURVE_FLAG_PARAMS,
+        (apl_curve_claws, apl_curve_boutons)) if v
+    }
+    values = {k: float(v) for k, v in zip(APL_CURVE_VALUE_PARAMS,
+        (apl_curve_ref, apl_curve_n, apl_curve_ceiling, apl_curve_thr)) if v is not None
+    }
+    if len(flags) == 0:
+        if len(values) > 0:
+            raise ValueError(f'{", ".join(values)} require apl_curve_claws and / or '
+                'apl_curve_boutons (the curve is off otherwise)'
+            )
+        return dict()
+
+    if 'apl_curve_ref' not in values:
+        raise ValueError('apl_curve_claws / apl_curve_boutons require apl_curve_ref (the '
+            'reference APL potential, where the curve equals the linear inhibition)'
+        )
+    full = {**APL_CURVE_DEFAULTS, **values}
+    check_apl_curve_values(ref=full['apl_curve_ref'], n=full['apl_curve_n'],
+        ceiling=full['apl_curve_ceiling'], thr=full['apl_curve_thr']
+    )
+    return {**flags, **values}
+
+
+def set_apl_curve_params(mp: osm.ModelParams, params: Dict[str, Any]) -> None:
+    """Sets `APL_CURVE_PARAMS` in `params` (e.g. from `apl_curve_param_dict`) on olfsysm
+    `mp.kc`. Nothing is set (so olfsysm builds without the curve still work) if `params`
+    is empty.
+
+    Must be called before any simulation (the tuning included).
+    """
+    for k, v in params.items():
+        assert k in APL_CURVE_PARAMS, k
+        if not hasattr(mp.kc, k):
+            raise RuntimeError(f'{k} requires an olfsysm build with mp.kc.{k} (olfsysm '
+                '"a curve between the APL\'s potential and its inhibition" or later); '
+                'pull and reinstall olfsysm'
+            )
+        v = bool(v) if k in APL_CURVE_FLAG_PARAMS else float(v)
+        setattr(mp.kc, k, v)
+        assert getattr(mp.kc, k) == v
+
+
 # TODO also skip stuff equal to default in fit_mb_model (so that if we explicitly
 # specify it for one test later, still matches old repro outputs, at least assuming
 # defaults didn't change...)?
@@ -924,9 +1077,9 @@ def format_model_params(model_kws: ParamDict, *, human: bool = False, sep: str =
         **{k: None for k in AL_INH_PARAMS + KC_KC_INH_PARAMS + CLAW_SAT_PARAMS +
             BOUTON_DEPLETION_PARAMS + EXT_INH_PARAMS + EXT_INH_RECORDED_PARAMS +
             KC_SPIKING_PARAMS + TIME_PARAMS + APL_DYNAMICS_PARAMS + CLAW_INH_POOL_PARAMS +
-            PN_RATES_PARAMS + PN_RATES_RECORDED_PARAMS
+            PN_RATES_PARAMS + PN_RATES_RECORDED_PARAMS + APL_CURVE_VALUE_PARAMS
         },
-        **{k: False for k in APL_INH_FORM_PARAMS},
+        **{k: False for k in APL_INH_FORM_PARAMS + APL_CURVE_FLAG_PARAMS},
         **{k: False for k in KC_KC_FLAG_PARAMS},
         **{k: None for k in MBC1_PARAMS if k not in MBC1_FLAG_PARAMS},
         **{k: False for k in MBC1_FLAG_PARAMS},
@@ -938,7 +1091,7 @@ def format_model_params(model_kws: ParamDict, *, human: bool = False, sep: str =
         for k in KC_KC_INH_PARAMS + ('claw_sat', 'claw_thr', 'claw_thr_width',
             'claw_thr_subgain', 'claw_pow', 'claw_pow_ref') + BOUTON_DEPLETION_PARAMS +
             EXT_INH_RECORDED_PARAMS + KC_SPIKING_PARAMS + TIME_PARAMS +
-            APL_DYNAMICS_PARAMS + CLAW_INH_POOL_PARAMS +
+            APL_DYNAMICS_PARAMS + CLAW_INH_POOL_PARAMS + APL_CURVE_VALUE_PARAMS +
             tuple(k for k in MBC1_PARAMS if k not in MBC1_FLAG_PARAMS)
     }
 
@@ -13810,6 +13963,9 @@ def fit_mb_model(orn_deltas: pd.DataFrame, *,
     kc_accom_k: Optional[float] = None, kc_accom_tau: Optional[float] = None,
     time_stim_end: Optional[float] = None, time_end: Optional[float] = None,
     apl_taum: Optional[float] = None,
+    apl_curve_claws: bool = False, apl_curve_boutons: bool = False,
+    apl_curve_ref: Optional[float] = None, apl_curve_n: Optional[float] = None,
+    apl_curve_ceiling: Optional[float] = None, apl_curve_thr: Optional[float] = None,
     # TODO replace return_dynamics w/ save_dynamics, then use new olfsysm code (to save
     # .npy files for everything) and alongside save parquet(+csv) indices from python in
     # here
@@ -14470,6 +14626,47 @@ def fit_mb_model(orn_deltas: pd.DataFrame, *,
             ms); coupled APL units need more (see `max_apl_unit_coupling`). Passing the
             default explicitly does not change outputs (but is recorded).
 
+        apl_curve_claws: if True, the APL>claw inhibition (APL>KC w/o
+            `one_row_per_claw`) follows a curve of the APL's potential (olfsysm
+            `mp.kc.apl_curve_claws`): where the linear form has each claw's APL weight
+            times the APL's potential `A` at the step before (times each claw's shares of
+            the units' potentials, if the APL is split into units), it has the weight
+            times `apl_curve(A, ref=apl_curve_ref, n=apl_curve_n,
+            ceiling=apl_curve_ceiling, thr=apl_curve_thr)`, applied to each unit's own
+            potential before the shares are summed. With `apl_inh_divisive` the curved
+            inhibition is the one that divides. The APL's own dynamics (its potential,
+            saved in `inh_sims`) keep their form; only what its synapses deliver changes.
+            Active in every simulation, threshold / APL tuning included, so tuned APL
+            weight scales are those the curve needs. Requires `apl_curve_ref`. False (the
+            default) keeps the linear form, and is not recorded in output params (nor are
+            the other `apl_curve_*` kwargs, unless a switch is on).
+
+        apl_curve_boutons: if True, likewise for the APL>bouton inhibition (olfsysm
+            `mp.kc.apl_curve_boutons`), with the same curve (and with
+            `bouton_inh_divisive`, the curved inhibition divides). Requires
+            `prat_boutons=True` and `apl_curve_ref`. Independent of `apl_curve_claws`.
+
+        apl_curve_ref: the reference potential `ref` of the curve (olfsysm
+            `mp.kc.apl_curve_ref`), in the units of the APL's potential (`inh_sims`; one
+            value for all APL units), where every curve equals the linear inhibition.
+            Fixed through tuning. Required by either switch; must be finite and > 0.
+
+        apl_curve_n: the curve's exponent (olfsysm `mp.kc.apl_curve_n`, default 1 if
+            None). Must be finite and > 0.
+
+        apl_curve_ceiling: the curve's ceiling, in units of `apl_curve_ref` (olfsysm
+            `mp.kc.apl_curve_ceiling`, default inf, none, if None). Must be > 1 (or inf).
+
+        apl_curve_thr: the curve's threshold, in units of `apl_curve_ref` (olfsysm
+            `mp.kc.apl_curve_thr`, default 0 if None): the curve is 0 up to
+            `apl_curve_thr * apl_curve_ref`, and rises linearly (for `apl_curve_n=1`) to
+            `apl_curve_ref` at the reference. Must be finite and in [0, 1).
+
+            `apl_curve_n`, `apl_curve_ceiling` and `apl_curve_thr` require a switch on.
+            At their defaults the curve is the identity on the potential (which olfsysm
+            keeps non-negative), so a switch on with only `apl_curve_ref` gives the
+            linear outputs exactly (but is recorded).
+
         _wPNKC / _wAPLKC / _wKCAPL / _wAPLPN / _wPNAPL: (internal use only, e.g. tests)
             hardcoded connectivity / APL weights, used instead of `connectome_wPNKC` /
             `connectome_APL_weights` outputs (`_wAPLKC` requires
@@ -15064,6 +15261,17 @@ def fit_mb_model(orn_deltas: pd.DataFrame, *,
     # tuning included)
     apl_dynamics_params = apl_dynamics_param_dict(apl_taum=apl_taum)
     set_apl_dynamics_params(mp, apl_dynamics_params)
+
+    # (only if a switch is on, to also add to param_dict below. set before any
+    # simulation, tuning included)
+    apl_curve_params = apl_curve_param_dict(apl_curve_claws=apl_curve_claws,
+        apl_curve_boutons=apl_curve_boutons, apl_curve_ref=apl_curve_ref,
+        apl_curve_n=apl_curve_n, apl_curve_ceiling=apl_curve_ceiling,
+        apl_curve_thr=apl_curve_thr
+    )
+    if apl_curve_boutons and not prat_boutons:
+        raise ValueError('apl_curve_boutons requires prat_boutons=True')
+    set_apl_curve_params(mp, apl_curve_params)
 
     # (KC / bouton x odor DataFrames w/ columns in orn_deltas order. rows are aligned to
     # the model's KCs / boutons, and the matrices set into rv, below, after rv is
@@ -18193,6 +18401,7 @@ def fit_mb_model(orn_deltas: pd.DataFrame, *,
     param_dict.update(kc_spiking_params)
     param_dict.update(time_params)
     param_dict.update(apl_dynamics_params)
+    param_dict.update(apl_curve_params)
 
     if use_connectome_APL_weights:
         # TODO assert 'wAPLKC' and 'wKCAPL' either are or are not in param_dict?
@@ -18897,7 +19106,8 @@ def make_fixed_param_kc_simulator(orn_deltas: pd.DataFrame, *,
             `claw_pow_ref` / `bouton_ves_p` / `ext_inh_kc` / `ext_inh_bouton` /
             `ext_inh_scale` / `apl_inh_divisive` / `bouton_inh_divisive` /
             `claw_inh_pool` / `kc_refractory_period` / `kc_adapt_inc` /
-            `kc_adapt_tau` / `kc_accom_k` / `kc_accom_tau`) apply to the
+            `kc_adapt_tau` / `kc_accom_k` / `kc_accom_tau` / `APL_CURVE_PARAMS`) apply
+            to the
             initial call and to all simulations (the external inhibition matrices stay
             set in the olfsysm variables the simulations reuse). So do `TIME_PARAMS`
             (`time_stim_end`, `time_end`: the odor pulse and the simulation length),
