@@ -1,6 +1,7 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <pybind11/eigen.h>
+#include <pybind11/numpy.h>
 
 #include <memory>
 
@@ -147,6 +148,12 @@ PYBIND11_MODULE(olfsysm, m) {
         .def_readwrite("adapt_tau", &ModelParams::KC::adapt_tau)
         .def_readwrite("accom_k", &ModelParams::KC::accom_k)
         .def_readwrite("accom_tau", &ModelParams::KC::accom_tau)
+        .def_readwrite("apl_curve_claws", &ModelParams::KC::apl_curve_claws)
+        .def_readwrite("apl_curve_boutons", &ModelParams::KC::apl_curve_boutons)
+        .def_readwrite("apl_curve_ref", &ModelParams::KC::apl_curve_ref)
+        .def_readwrite("apl_curve_n", &ModelParams::KC::apl_curve_n)
+        .def_readwrite("apl_curve_ceiling", &ModelParams::KC::apl_curve_ceiling)
+        .def_readwrite("apl_curve_thr", &ModelParams::KC::apl_curve_thr)
         .def_readwrite("ignore_ffapl", &ModelParams::KC::ignore_ffapl)
         .def_readwrite("fixed_thr", &ModelParams::KC::fixed_thr)
         .def_readwrite("n_claws_active_to_spike", &ModelParams::KC::n_claws_active_to_spike)
@@ -346,6 +353,24 @@ PYBIND11_MODULE(olfsysm, m) {
 
     m.def("run_FFAPL_sims", &run_FFAPL_sims, R"pbdoc(
         Run FFAPL sims for all oors.
+    )pbdoc");
+
+    m.def("apl_curve", [](ModelParams const& p,
+            py::array_t<double, py::array::c_style | py::array::forcecast> A) {
+        check_apl_curve_values(p);
+        py::buffer_info const in = A.request();
+        py::array_t<double> out(in.shape);
+        double const* src = static_cast<double const*>(in.ptr);
+        double* dst = static_cast<double*>(out.request().ptr);
+        for (py::ssize_t i = 0; i < in.size; i++) {
+            dst[i] = apl_curve(p, src[i]);
+        }
+        return out;
+    }, py::arg("p"), py::arg("A"), R"pbdoc(
+        The APL curve of p.kc.apl_curve_ref / _n / _ceiling / _thr (whatever the
+        switches), elementwise over the array A (any shape; returned in that shape): the
+        values sim_KC_layer multiplies by the weights of a site whose switch is on (bit
+        for bit). Raises ValueError for invalid values (e.g. the default ref, 0).
     )pbdoc");
 
     m.def("run_KC_sims", &run_KC_sims, R"pbdoc(

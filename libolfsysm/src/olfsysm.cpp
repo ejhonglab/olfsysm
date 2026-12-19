@@ -292,6 +292,13 @@ ModelParams const DEFAULT_PARAMS = []() {
     // no threshold accommodation
     p.kc.accom_k                  = 0.0;
     p.kc.accom_tau                = 0.15;
+    // the APL's inhibition linear in its potential (no curve at either site)
+    p.kc.apl_curve_claws          = false;
+    p.kc.apl_curve_boutons        = false;
+    p.kc.apl_curve_ref            = 0.0;
+    p.kc.apl_curve_n              = 1.0;
+    p.kc.apl_curve_ceiling        = std::numeric_limits<double>::infinity();
+    p.kc.apl_curve_thr            = 0.0;
 
     p.kc.ignore_ffapl             = false;
     p.kc.fixed_thr                = 0;
@@ -1013,6 +1020,52 @@ void check_kc_spiking(ModelParams const& p) {
         check(std::isfinite(p.kc.accom_tau) && p.kc.accom_tau > 0);
         // (as for adaptation)
         check(p.kc.n_claws_active_to_spike <= 0);
+    }
+}
+
+double apl_curve(ModelParams const& p, double A) {
+    double const ref = p.kc.apl_curve_ref;
+    double const thr = p.kc.apl_curve_thr;
+    double x = A;
+    if (thr > 0) {
+        x = (A - thr * ref) / (1.0 - thr);
+    }
+    // (also 0 for NaN)
+    if (!(x > 0)) {
+        return 0.0;
+    }
+    double const b = x / ref;
+    // (exactly 1 at n = 1, so the linear setting returns x, i.e. A, exactly)
+    double const bn1 = std::pow(b, p.kc.apl_curve_n - 1.0);
+    if (std::isinf(p.kc.apl_curve_ceiling)) {
+        return x * bn1;
+    }
+    // x * b^(n-1) / (h + (1 - h) * b^n), in a form finite for any finite x
+    double const h = 1.0 - 1.0 / p.kc.apl_curve_ceiling;
+    return x / (h / bn1 + (1.0 - h) * b);
+}
+
+void check_apl_curve_values(ModelParams const& p) {
+    // (also false for NaN)
+    check(std::isfinite(p.kc.apl_curve_ref) && p.kc.apl_curve_ref > 0);
+    check(std::isfinite(p.kc.apl_curve_n) && p.kc.apl_curve_n > 0);
+    // (inf: no ceiling)
+    check(p.kc.apl_curve_ceiling > 1);
+    check(std::isfinite(p.kc.apl_curve_thr) && p.kc.apl_curve_thr >= 0 &&
+        p.kc.apl_curve_thr < 1
+    );
+}
+
+/* Checks the APL curve's parameters, if either switch is on (see p.kc.apl_curve_claws).
+ */
+void check_apl_curve(ModelParams const& p) {
+    if (!p.kc.apl_curve_claws && !p.kc.apl_curve_boutons) {
+        return;
+    }
+    check_apl_curve_values(p);
+    if (p.kc.apl_curve_boutons) {
+        // (no APL>bouton inhibition to curve otherwise)
+        check(p.pn.preset_wAPLPN);
     }
 }
 
@@ -1940,6 +1993,7 @@ void fit_sparseness(ModelParams const& p, RunVars& rv) {
     // (as in run_KC_sims, since fit_sparseness can also be called directly)
     check_ext_inh(p, rv);
     check_kc_spiking(p);
+    check_apl_curve(p);
 
     // TODO check weights up here too in any cases? just preset_*? checked below in
     // what should be all cases, but only after a bit of monkeying w/ weights
@@ -3037,6 +3091,11 @@ void sim_KC_layer(
 
     // if true, inh/Is have one row per APL unit (rather than one row)
     bool const apl_units = p.kc.n_apl_units > 1;
+    // the curve between the APL's potential and its inhibition, at each site (see
+    // p.kc.apl_curve_claws; checked in run_KC_sims / fit_sparseness)
+    bool const curve_claws = p.kc.apl_curve_claws;
+    bool const curve_boutons = p.kc.apl_curve_boutons;
+    auto const curve = [&p](double A) { return apl_curve(p, A); };
     // total coupling conductance of each APL unit (for coupling currents
     // sum_v coupling(u, v) * (inh(v) - inh(u)))
     Column apl_unit_coupling_sums;
@@ -3143,15 +3202,31 @@ void sim_KC_layer(
         Column kc_inh;
         Column bouton_inh;
         if (!apl_units) {
-            kc_inh = rv.kc.wAPLKC * inh(t-1);
+            // (the curve, at a site whose switch is on, of the APL's potential)
+            kc_inh = rv.kc.wAPLKC * (curve_claws ? curve(inh(t-1)) : inh(t-1));
             if (p.pn.preset_wAPLPN) {
-                bouton_inh = rv.pn.wAPLPN * inh(t-1);
+                bouton_inh = rv.pn.wAPLPN * (
+                    curve_boutons ? curve(inh(t-1)) : inh(t-1)
+                );
             }
-        } else {
+        } else if (!curve_claws && !curve_boutons) {
             kc_inh = rv.kc.wAPLKC.cwiseProduct(rv.kc.wAPLKC_units * inh.col(t-1));
             if (p.pn.preset_wAPLPN) {
                 bouton_inh = rv.pn.wAPLPN.cwiseProduct(
                     rv.pn.wAPLPN_units * inh.col(t-1)
+                );
+            }
+        } else {
+            // the curve of each unit's own potential, before the sum over each claw's
+            // (bouton's) shares of the units
+            Column const inh_prev = inh.col(t-1);
+            Column const inh_curved = inh_prev.unaryExpr(curve);
+            kc_inh = rv.kc.wAPLKC.cwiseProduct(
+                rv.kc.wAPLKC_units * (curve_claws ? inh_curved : inh_prev)
+            );
+            if (p.pn.preset_wAPLPN) {
+                bouton_inh = rv.pn.wAPLPN.cwiseProduct(
+                    rv.pn.wAPLPN_units * (curve_boutons ? inh_curved : inh_prev)
                 );
             }
         }
@@ -3810,6 +3885,15 @@ void run_KC_sims(ModelParams const& p, RunVars& rv, bool regen) {
                 p.kc.accom_tau
             ));
         }
+        // (only if on, so the logs of other models do not change)
+        if (p.kc.apl_curve_claws || p.kc.apl_curve_boutons) {
+            rv.log(cat("p.kc.apl_curve_claws=", p.kc.apl_curve_claws,
+                ", p.kc.apl_curve_boutons=", p.kc.apl_curve_boutons,
+                ", p.kc.apl_curve_ref=", p.kc.apl_curve_ref, ", p.kc.apl_curve_n=",
+                p.kc.apl_curve_n, ", p.kc.apl_curve_ceiling=", p.kc.apl_curve_ceiling,
+                ", p.kc.apl_curve_thr=", p.kc.apl_curve_thr
+            ));
+        }
         rv.log(cat("p.kc.wPNKC_one_row_per_claw=", p.kc.wPNKC_one_row_per_claw));
         if (p.kc.wPNKC_one_row_per_claw) {
             rv.log(cat("p.kc.allow_net_inh_per_claw=", p.kc.allow_net_inh_per_claw));
@@ -3935,6 +4019,7 @@ void run_KC_sims(ModelParams const& p, RunVars& rv, bool regen) {
 
     check_ext_inh(p, rv);
     check_kc_spiking(p);
+    check_apl_curve(p);
 
     if (p.kc.n_claws_active_to_spike != -1) {
         check(p.kc.n_claws_active_to_spike > 0);

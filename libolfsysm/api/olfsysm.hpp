@@ -508,6 +508,48 @@ struct ModelParams {
         double accom_k;
         double accom_tau;
 
+        /* A curve between the APL's potential and the inhibition it delivers, with a
+         * switch for each site (on Tom's word of 2026-12-18, for the KC-remapping queue's
+         * E191): apl_curve_claws for the APL>claw inhibition (APL>KC without
+         * wPNKC_one_row_per_claw), apl_curve_boutons for the APL>bouton inhibition
+         * (pn.preset_wAPLPN). Where the linear form multiplies the APL's potential A at
+         * t-1 (inh; with n_apl_units > 1, each unit's own potential, before the sum over
+         * a claw's or bouton's shares of the units) by the weights, a site whose switch
+         * is on multiplies f(A) (apl_curve, below), with a = A / ref:
+         *   f(A) = ref * g(b),   b = max((a - thr) / (1 - thr), 0),
+         *   g(b) = b^n                                    (ceiling = inf),
+         *   g(b) = ceiling * b^n / (ceiling - 1 + b^n)    (ceiling > 1),
+         * where ref = apl_curve_ref, n = apl_curve_n, ceiling = apl_curve_ceiling and
+         * thr = apl_curve_thr (ceiling and thr in units of ref). Every curve passes
+         * through the reference (f(ref) = ref, the linear inhibition there), is 0 at and
+         * below thr * ref, and tends to ceiling * ref; its slope at the reference is
+         * n * (1 - 1 / ceiling) / (1 - thr) (linear: 1). Forms: a power n (cooperative
+         * release); a Hill curve, n with a ceiling (e.g. n = 4, ceiling = 2:
+         * ref * a^4 / (0.5 + 0.5 a^4); in the form ref * a^n / (h + (1 - h) a^n),
+         * h = 1 - 1 / ceiling); a saturating curve, n = 1 with a ceiling
+         * (ref * a / (0.5 + 0.5 a) for ceiling = 2); threshold-linear, thr with n = 1;
+         * and their combinations. The divisive forms (apl_inh_divisive,
+         * pn.bouton_inh_divisive) divide by 1 plus the curved inhibition. The APL's own
+         * dynamics keep their form (inh_sims, apl_unit_inh_sims and Is hold its
+         * potential and current, not f), and so does anything not at a switched site.
+         * Active in every KC simulation (sim_KC_layer: the odor simulations and every
+         * tuning loop of fit_sparseness), with ref fixed (tuning scales the weights, not
+         * the curve).
+         *
+         * With a switch on: ref must be finite and > 0 (it has no default: 0 is refused),
+         * n finite and > 0, ceiling > 1 (inf for none) and thr finite and in [0, 1);
+         * apl_curve_boutons requires pn.preset_wAPLPN. At n = 1, ceiling = inf, thr = 0
+         * (the defaults) f(A) is max(A, 0), and exactly A for A > 0 (computed as A * 1),
+         * so, the APL's potentials being non-negative, the outputs are the linear ones
+         * exactly. Defaults: both switches false (off; outputs unchanged), ref 0, n 1,
+         * ceiling inf, thr 0. */
+        bool apl_curve_claws;
+        bool apl_curve_boutons;
+        double apl_curve_ref;
+        double apl_curve_n;
+        double apl_curve_ceiling;
+        double apl_curve_thr;
+
         /* Ignore the FFAPL during KC simulation, even if run_FFAPL_sims has
          * been called. */
         bool ignore_ffapl;
@@ -1128,6 +1170,18 @@ void sim_KC_layer(
 
 /* Run ORN and LN sims for all odors. */
 void run_ORN_LN_sims(ModelParams const& p, RunVars& rv);
+
+/* The curve of p.kc.apl_curve_ref / _n / _ceiling / _thr (see p.kc.apl_curve_claws) at
+ * the APL potential A, whatever the switches: what sim_KC_layer multiplies by the weights
+ * of a site whose switch is on. Computed, with x = A (thr = 0) or
+ * x = (A - thr * ref) / (1 - thr), and b = x / ref, as 0 for x <= 0 (or NaN), else
+ * x * b^(n - 1) (ceiling = inf) or x / (h / b^(n - 1) + (1 - h) * b), h = 1 - 1 / ceiling.
+ * Does not check the values (see check_apl_curve_values). */
+double apl_curve(ModelParams const& p, double A);
+
+/* Throws std::invalid_argument unless the curve's values (p.kc.apl_curve_ref / _n /
+ * _ceiling / _thr) are valid (see p.kc.apl_curve_claws). */
+void check_apl_curve_values(ModelParams const& p);
 
 /* Run PN sims for all odors (then setting any rv.pn.preset_rates). */
 void run_PN_sims(ModelParams const& p, RunVars& rv);

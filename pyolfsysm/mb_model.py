@@ -890,11 +890,12 @@ def apl_curve(potential: Union[float, np.ndarray], *, ref: float, n: float = 1.0
       (ceilings of 4/3, 4 and 8 times the reference are `h` 0.25, 0.75 and 0.875);
     - threshold-linear: `thr` (e.g. 0.67) with `n=1`, `ref * max((a - thr) / (1 - thr), 0)`.
 
-    The forms combine (e.g. a threshold with a power and a ceiling). At `n=1`,
-    `ceiling=inf`, `thr=0` (olfsysm's defaults) it returns `max(potential, 0)`, and
-    exactly `potential` where that is positive (it is computed as
-    `x * b**(n - 1) / (h + (1 - h) * b**n)`, with `x = potential` when `thr == 0`, so no
-    division by `ref` enters the result there).
+    The forms combine (e.g. a threshold with a power and a ceiling). It is computed, with
+    `x = ref * b` (`x = potential` when `thr == 0`), as `x * b**(n - 1)` without a ceiling
+    and `x / (h / b**(n - 1) + (1 - h) * b)`, `h = 1 - 1 / ceiling`, with one (the same
+    function, finite for any finite potential). So at `n=1`, `ceiling=inf`, `thr=0`
+    (olfsysm's defaults) it returns `max(potential, 0)`, and exactly `potential` where
+    that is positive (`x * 1`: no division by `ref` enters the result).
 
     olfsysm's own function (`olfsysm.apl_curve(mp, A)`, which reads `ref`, `n`, `ceiling`
     and `thr` from `mp.kc.apl_curve_*`) gives the values the simulation uses bit for bit;
@@ -925,7 +926,7 @@ def apl_curve(potential: Union[float, np.ndarray], *, ref: float, n: float = 1.0
             out = x * bn1
         else:
             h = 1.0 - 1.0 / ceiling
-            out = x * bn1 / (h + (1.0 - h) * (bn1 * b))
+            out = x / (h / bn1 + (1.0 - h) * b)
     return np.where(pos, out, 0.0)
 
 
